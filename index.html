@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>PC 미리보기 — 그린 영역만 모자이크(레벨 3단계)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;background:#000;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden}
+  #ui{
+    position:fixed;top:10px;left:10px;z-index:10;display:flex;gap:10px;flex-wrap:wrap;align-items:center;
+    background:rgba(20,20,20,.72);color:#eee;border-radius:12px;padding:10px 12px;backdrop-filter:blur(6px)
+  }
+  #ui label{font-size:13px;opacity:.95}
+  #ui input[type="range"]{width:120px}
+  button,input[type="file"],select{background:#2a2a2a;color:#fff;border:1px solid #444;border-radius:8px;padding:6px 10px;cursor:pointer}
+  button:hover,input[type="file"]:hover,select:hover{background:#333}
+  fieldset{border:1px solid #555;border-radius:10px;padding:6px 8px}
+  legend{font-size:12px;color:#aaa}
+  #hint{position:fixed;bottom:10px;left:10px;color:#bbb;font-size:12px;opacity:.8}
+  canvas{display:block}
+</style>
+</head>
+<body>
+  <div id="ui">
+    <label>동영상: <input id="file" type="file" accept="video/*"></label>
+
+    <label>모자이크 쪽:
+      <select id="mosaicSide">
+        <option value="right">오른쪽</option>
+        <option value="left">왼쪽</option>
+      </select>
+    </label>
+
+    <fieldset>
+      <legend>브러시</legend>
+      <label>크기: <input id="brushSize" type="range" min="5" max="120" step="1" value="35"><span id="brushVal">35</span></label>
+      <label><input type="checkbox" id="eraser"> 지우개</label>
+      <button id="clearMasks">마스크 전체 지우기</button>
+    </fieldset>
+
+    <fieldset>
+      <legend>레벨 선택 (칠할 때 적용)</legend>
+      <label><input type="radio" name="level" value="1" checked> L1</label>
+      <label><input type="radio" name="level" value="2"> L2</label>
+      <label><input type="radio" name="level" value="3"> L3</label>
+    </fieldset>
+
+    <fieldset>
+      <legend>레벨별 블록 크기(px)</legend>
+      <label>L1: <input id="b1" type="range" min="2" max="40" step="1" value="6"><span id="b1v">6</span></label>
+      <label>L2: <input id="b2" type="range" min="2" max="40" step="1" value="10"><span id="b2v">10</span></label>
+      <label>L3: <input id="b3" type="range" min="2" max="40" step="1" value="16"><span id="b3v">16</span></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>불규칙(jitter)</legend>
+      <label>정도: <input id="jitter" type="range" min="0" max="1" step="0.01" value="0.2"><span id="jitterVal">0.20</span></label>
+    </fieldset>
+
+    <button id="play">재생/일시정지</button>
+    <button id="resetView">리셋(레이아웃)</button>
+  </div>
+  <div id="hint">팁: 마우스로 해당 패널 위를 칠해 모자이크 적용 영역을 만들 수 있습니다. L1~L3로 부위별 세기를 달리하세요.</div>
+
+  <script type="module">
+    import * as THREE from "https://unpkg.com/three@0.160.0/build/three.module.js";
+
+    // ===== Renderer / Scene / Camera (Orthographic split) =====
+    const renderer = new THREE.WebGLRenderer({antialias:true, alpha:false});
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    let cam;
+    function makeOrthoCamera(){
+      const w = innerWidth, h = innerHeight;
+      cam = new THREE.OrthographicCamera(-w/2, w/2, h/2, -h/2, -1000, 1000);
+      cam.position.set(0,0,10);
+      cam.lookAt(0,0,0);
+    }
+    makeOrthoCamera();
+
+    // ===== Video & Texture =====
+    const video = document.createElement('video');
+    video.playsInline = true; video.muted = true; video.loop = true; video.crossOrigin='anonymous';
+    const videoTex = new THREE.VideoTexture(video);
+    videoTex.colorSpace = THREE.SRGBColorSpace;
+
+    // ===== Mask Canvases (3 levels) =====
+    const maskCount = 3;
+    let maskCanvas = [], maskCtx = [], maskTex = [];
+    let viewW = innerWidth, viewH = innerHeight;
+
+    function allocMasks(w, h){
+      maskCanvas.forEach((c,i)=>{ /* old GC by drop refs */ });
+      maskCanvas = []; maskCtx = []; maskTex = [];
+      for (let i=0;i<maskCount;i++){
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = 'black';
+        ctx.fillRect(0,0,w,h); // 초기: 전부 0(미적용)
+        maskCanvas.push(c); maskCtx.push(ctx);
+        const tex = new THREE.CanvasTexture(c);
+        tex.minFilter = THREE.LinearFilter; tex.magFilter = THREE.LinearFilter;
+        tex.needsUpdate = true;
+        maskTex.push(tex);
+      }
+    }
+    allocMasks(viewW, viewH);
+
+    function clearAllMasks(){
+      for (let i=0;i<maskCount;i++){
+        const ctx = maskCtx[i];
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.fillStyle = 'black';
+        ctx.fillRect(0,0,maskCanvas[i].width, maskCanvas[i].height);
+        maskTex[i].needsUpdate = true;
+      }
+    }
+
+    // ===== Materials (normal / mosaic-with-mask) =====
+    // Shader: 마스크가 0이면 원본, >0이면 모자이크. 레벨별 마스크 * 블록크기 -> per-pixel blockSize.
+    const mosaicMaskShader = {
+      uniforms:{
+        map: { value: videoTex },
+        texSize: { value: new THREE.Vector2(1920,1080) },
+        jitter: { value: 0.2 },
+
+        mask1: { value: maskTex[0] },
+        mask2: { value: maskTex[1] },
+        mask3: { value: maskTex[2] },
+
+        block1: { value: 6.0 },
+        block2: { value: 10.0 },
+        block3: { value: 16.0 },
+      },
+      vertexShader:/*glsl*/`
+        attribute vec2 aUv;
+        varying vec2 vUv;
+        void main(){
+          vUv = aUv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);
+        }
+      `,
+      fragmentShader:/*glsl*/`
+        precision highp float;
+        uniform sampler2D map;
+        uniform vec2 texSize;
+        uniform float jitter;
+
+        uniform sampler2D mask1;
+        uniform sampler2D mask2;
+        uniform sampler2D mask3;
+        uniform float block1;
+        uniform float block2;
+        uniform float block3;
+
+        varying vec2 vUv;
+
+        float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453); }
+
+        vec4 sampleMosaic(float blockSize){
+          // 모자이크 샘플
+          vec2 pixel = vUv * texSize;
+          vec2 bIdx = floor(pixel / blockSize);
+          float h = hash(bIdx);
+          vec2 jitterOff = (vec2(fract(h*13.1), fract(h*7.7)) - 0.5) * (blockSize * jitter);
+          vec2 samplePx = (bIdx * blockSize + blockSize*0.5) + jitterOff;
+          vec2 uv = samplePx / texSize;
+          return texture2D(map, uv);
+        }
+
+        void main(){
+          // 레벨 마스크(흑백)
+          float m1 = texture2D(mask1, vUv).r;
+          float m2 = texture2D(mask2, vUv).r;
+          float m3 = texture2D(mask3, vUv).r;
+
+          float w = m1 + m2 + m3;     // 총 가중치
+          vec4 cNormal = texture2D(map, vUv);
+
+          if (w < 0.001) {
+            gl_FragColor = cNormal; // 마스크 없으면 원본
+            return;
+          }
+
+          // 가중 평균 blockSize (마스크가 겹칠 경우 중간값)
+          float bs = (m1*block1 + m2*block2 + m3*block3) / max(w, 1e-6);
+          vec4 cMosaic = sampleMosaic(bs);
+
+          // 영역 내부는 모자이크, 외부는 원본
+          // 경계를 약간 부드럽게 (0~1 clamp)
+          float t = clamp(w, 0.0, 1.0);
+          gl_FragColor = mix(cNormal, cMosaic, t);
+        }
+      `
+    };
+
+    const mosaicMaskedMat = new THREE.ShaderMaterial({
+      uniforms: THREE.UniformsUtils.clone(mosaicMaskShader.uniforms),
+      vertexShader: mosaicMaskShader.vertexShader,
+      fragmentShader: mosaicMaskShader.fragmentShader,
+      transparent:false
+    });
+    // 연결
+    mosaicMaskedMat.uniforms.map.value = videoTex;
+    mosaicMaskedMat.uniforms.mask1.value = maskTex[0];
+    mosaicMaskedMat.uniforms.mask2.value = maskTex[1];
+    mosaicMaskedMat.uniforms.mask3.value = maskTex[2];
+
+    // 일반 원본용
+    const normalMat = new THREE.ShaderMaterial({
+      uniforms:{ map:{value:videoTex} },
+      vertexShader:/*glsl*/`
+        attribute vec2 aUv;
+        varying vec2 vUv;
+        void main(){ vUv=aUv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }
+      `,
+      fragmentShader:/*glsl*/`
+        precision highp float;
+        uniform sampler2D map; varying vec2 vUv;
+        void main(){ gl_FragColor = texture2D(map, vUv); }
+      `
+    });
+
+    // ===== Two panels (left/right) =====
+    let meshLeft, meshRight, geomLeft, geomRight;
+    function rebuildPanels(){
+      // clear
+      [meshLeft, meshRight].forEach(m => { if(m){ scene.remove(m); m.geometry.dispose(); }});
+      const w = innerWidth, h = innerHeight, halfW = w/2;
+
+      const vidW = Math.max(1, video.videoWidth||1920);
+      const vidH = Math.max(1, video.videoHeight||1080);
+      const vidAspect = vidW/vidH;
+
+      const panelW = halfW, panelH = h;
+      const drawH = panelH;
+      const drawW = drawH * vidAspect;
+      const quadW = drawW, quadH = drawH;
+
+      function makeQuad(xCenter){
+        const x0 = xCenter - quadW/2, x1 = xCenter + quadW/2;
+        const y0 = -quadH/2,          y1 =  quadH/2;
+        const positions = new Float32Array([
+          x0,y0,0,  x1,y0,0,  x1,y1,0,
+          x0,y0,0,  x1,y1,0,  x0,y1,0
+        ]);
+        const uvs = new Float32Array([
+          0,0, 1,0, 1,1,
+          0,0, 1,1, 0,1
+        ]);
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.BufferAttribute(positions,3));
+        g.setAttribute('aUv', new THREE.BufferAttribute(uvs,2));
+        return g;
+      }
+
+      geomLeft  = makeQuad(-w/4);
+      geomRight = makeQuad( w/4);
+
+      const mosaicSide = document.getElementById('mosaicSide').value;
+      const leftMat  = (mosaicSide==='left')  ? mosaicMaskedMat : normalMat;
+      const rightMat = (mosaicSide==='right') ? mosaicMaskedMat : normalMat;
+
+      meshLeft  = new THREE.Mesh(geomLeft,  leftMat);
+      meshRight = new THREE.Mesh(geomRight, rightMat);
+      scene.add(meshLeft, meshRight);
+
+      mosaicMaskedMat.uniforms.texSize.value.set(vidW, vidH);
+
+      // update sizes
+      cam.left = -w/2; cam.right = w/2; cam.top = h/2; cam.bottom = -h/2; cam.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    }
+
+    // ===== Painting (mouse) on the active panel =====
+    const $ = id=>document.getElementById(id);
+    const $file=$('file'), $mosaicSide=$('mosaicSide'),
+          $brushSize=$('brushSize'), $brushVal=$('brushVal'), $eraser=$('eraser'), $clearMasks=$('clearMasks'),
+          $b1=$('b1'), $b2=$('b2'), $b3=$('b3'), $b1v=$('b1v'), $b2v=$('b2v'), $b3v=$('b3v'),
+          $jitter=$('jitter'), $jitterVal=$('jitterVal'), $play=$('play'), $resetView=$('resetView');
+
+    let activeLevel = 1;
+    document.querySelectorAll('input[name="level"]').forEach(r=>{
+      r.addEventListener('change', ()=>{ activeLevel = parseInt(document.querySelector('input[name="level"]:checked').value,10); });
+    });
+
+    $brushSize.addEventListener('input', ()=>{ $brushVal.textContent=$brushSize.value; });
+    $b1.addEventListener('input', ()=>{ $b1v.textContent=$b1.value; mosaicMaskedMat.uniforms.block1.value=parseFloat($b1.value); });
+    $b2.addEventListener('input', ()=>{ $b2v.textContent=$b2.value; mosaicMaskedMat.uniforms.block2.value=parseFloat($b2.value); });
+    $b3.addEventListener('input', ()=>{ $b3v.textContent=$b3.value; mosaicMaskedMat.uniforms.block3.value=parseFloat($b3.value); });
+    $jitter.addEventListener('input', ()=>{ $jitterVal.textContent=parseFloat($jitter.value).toFixed(2); mosaicMaskedMat.uniforms.jitter.value=parseFloat($jitter.value); });
+
+    $mosaicSide.addEventListener('change', rebuildPanels);
+    $clearMasks.addEventListener('click', ()=>{ clearAllMasks(); });
+
+    $file.addEventListener('change', async e=>{
+      const f = e.target.files?.[0]; if(!f) return;
+      const url = URL.createObjectURL(f);
+      await loadVideo(url);
+    });
+    $play.addEventListener('click', async ()=>{
+      if(video.paused){ try{ await video.play(); }catch(e){ console.warn(e);} }
+      else { video.pause(); }
+    });
+    $resetView.addEventListener('click', ()=>{
+      makeOrthoCamera();
+      resizeAll();
+    });
+
+    function loadVideo(src){
+      return new Promise((resolve,reject)=>{
+        video.src = src;
+        video.onloadedmetadata = ()=>{
+          mosaicMaskedMat.uniforms.texSize.value.set(video.videoWidth||1920, video.videoHeight||1080);
+          rebuildPanels();
+          video.play().then(resolve).catch(err=>{ console.warn('자동재생 실패:', err); resolve(); });
+        };
+        video.onerror = reject;
+      });
+    }
+
+    function resizeAll(){
+      viewW = innerWidth; viewH = innerHeight;
+      allocMasks(viewW, viewH);
+      // 새 캔버스를 셰이더에 재바인딩
+      mosaicMaskedMat.uniforms.mask1.value = maskTex[0];
+      mosaicMaskedMat.uniforms.mask2.value = maskTex[1];
+      mosaicMaskedMat.uniforms.mask3.value = maskTex[2];
+      if(video.src) rebuildPanels();
+      else renderer.setSize(viewW, viewH);
+    }
+
+    addEventListener('resize', resizeAll);
+
+    // == 마우스 그리기: 해당 패널 위 좌표 -> 마스크 캔버스에 점/선 그리기 ==
+    let isDrawing=false, lastX=0, lastY=0;
+    function screenToPanelUV(clientX, clientY, panel){ // panel: 'left' | 'right'
+      const w = innerWidth, h = innerHeight;
+      const halfW = w/2;
+      const withinLeft  = (clientX < halfW);
+      if (panel==='left' && !withinLeft) return null;
+      if (panel==='right' && withinLeft) return null;
+
+      // 오쏘 좌표에서 UV는 패널 내부 정규화 필요하지만
+      // 우리는 패널 전체를 마스크에 1:1로 대응시켜 간단히 화면 전체 좌표로 그립니다.
+      // 즉, 마스크는 '화면 기준'으로 칠하고, 셰이더에서는 동일한 vUv에 대응되는 스케일로 샘플.
+      // (좌/우 모두 전체 화면 기준 마스크를 사용: 패널 외부를 칠하더라도 해당 패널에서만 의미)
+      return { x: clientX, y: clientY };
+    }
+
+    function paintAt(x, y){
+      const radius = parseFloat($brushSize.value);
+      const erase = $eraser.checked;
+
+      // 어떤 패널 위인지 판별
+      const panel = (x < innerWidth/2) ? 'left' : 'right';
+      // 모자이크가 적용되는 패널에만 칠해도 되지만,
+      // 사용자 편의를 위해 '현재 모자이크 쪽' 패널에만 칠하도록 제한:
+      const want = document.getElementById('mosaicSide').value; // 'left' or 'right'
+      if (panel !== want) return; // 반대쪽은 칠하지 않음
+
+      // 화면 좌표 -> 마스크 캔버스 좌표 (동일)
+      const mx = x, my = y;
+
+      // 현재 레벨 마스크 컨텍스트 선택
+      const idx = activeLevel - 1;
+      const ctx = maskCtx[idx];
+      ctx.save();
+      ctx.globalCompositeOperation = erase ? 'destination-out' : 'source-over';
+      ctx.fillStyle = 'white';
+      ctx.strokeStyle = 'white';
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = radius*2;
+
+      if (!isDrawing){
+        ctx.beginPath();
+        ctx.arc(mx, my, radius, 0, Math.PI*2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(lastX, lastY);
+        ctx.lineTo(mx, my);
+        ctx.stroke();
+      }
+      ctx.restore();
+      maskTex[idx].needsUpdate = true;
+
+      lastX = mx; lastY = my;
+    }
+
+    addEventListener('pointerdown', e=>{ isDrawing=true; lastX=e.clientX; lastY=e.clientY; paintAt(e.clientX, e.clientY); });
+    addEventListener('pointermove',  e=>{ if(isDrawing) paintAt(e.clientX, e.clientY); });
+    addEventListener('pointerup',    ()=>{ isDrawing=false; });
+    addEventListener('pointerleave', ()=>{ isDrawing=false; });
+
+    // ===== Loop =====
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setAnimationLoop(()=>{
+      if(video.readyState>=2) videoTex.needsUpdate = true;
+      renderer.render(scene, cam);
+    });
+  </script>
+</body>
+</html>
